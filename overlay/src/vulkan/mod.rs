@@ -83,6 +83,13 @@ impl VulkanRenderBackend {
 }
 
 impl RenderBackend for VulkanRenderBackend {
+    fn set_vsync(&mut self, enabled: bool) {
+        log::warn!(
+            "The Vulkan renderer cannot change vsync at runtime (requested: {})",
+            enabled
+        );
+    }
+
     fn update_fonts_texture(&mut self, imgui: &mut imgui::Context) {
         self.frame_data_index = self.frame_data_index.wrapping_add(1);
         let frame_data = &self.frame_data[self.frame_data_index % self.frame_data.len()];
@@ -138,7 +145,7 @@ impl RenderBackend for VulkanRenderBackend {
         let next_image_result = unsafe {
             self.swapchain.loader.acquire_next_image(
                 self.swapchain.khr,
-                std::u64::MAX,
+                u64::MAX,
                 frame_data.semaphore_image_available,
                 vk::Fence::null(),
             )

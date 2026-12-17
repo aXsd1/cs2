@@ -68,9 +68,32 @@ use tokio::runtime;
 use utils::show_critical_error;
 use utils_state::StateRegistry;
 use view::ViewController;
-use windows::Win32::UI::Shell::IsUserAnAdmin;
-use windows::Win32::System::Console::GetConsoleWindow;
-use windows::Win32::UI::WindowsAndMessaging::{ShowWindow, SW_HIDE, SW_SHOW};
+use windows::Win32::{
+    System::{
+        Console::GetConsoleWindow,
+        Threading::{
+            GetCurrentProcess,
+            GetCurrentThread,
+            ProcessPowerThrottling,
+            SetPriorityClass,
+            SetProcessInformation,
+            SetThreadPriority,
+            ABOVE_NORMAL_PRIORITY_CLASS,
+            PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+            PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
+            PROCESS_POWER_THROTTLING_STATE,
+            THREAD_PRIORITY_ABOVE_NORMAL,
+        },
+    },
+    UI::{
+        Shell::IsUserAnAdmin,
+        WindowsAndMessaging::{
+            ShowWindow,
+            SW_HIDE,
+            SW_SHOW,
+        },
+    },
+};
 
 use crate::{
     enhancements::{
@@ -184,6 +207,9 @@ pub struct Application {
     pub settings_render_debug_window_changed: AtomicBool,
     pub username_state: Arc<Mutex<Option<String>>>,
     pub radar_session_info: Arc<Mutex<RadarSessionInfo>>,
+    pub settings_vsync_changed: AtomicBool,
+
+    pub last_game_state_update: Option<Instant>,
 }
 
 impl Application {
@@ -236,6 +262,12 @@ impl Application {
             controller.toggle_debug_overlay(settings.render_debug_window);
         }
 
+        if self.settings_vsync_changed.swap(false, Ordering::Relaxed) {
+            controller.set_vsync(self.settings().vsync);
+        }
+
+        controller.set_fps_limit(self.settings().fps_limit);
+
         Ok(())
     }
 
@@ -263,9 +295,22 @@ impl Application {
             }
         }
 
-        self.app_state.invalidate_states();
         if let Ok(mut view_controller) = self.app_state.resolve_mut::<ViewController>(()) {
             view_controller.update_screen_bounds(mint::Vector2::from_slice(&ui.io().display_size));
+        }
+
+        let refresh_interval = Duration::from_millis(u64::from(self.settings().state_interval_ms));
+        if self
+            .last_game_state_update
+            .map_or(true, |last| last.elapsed() >= refresh_interval)
+        {
+            self.last_game_state_update = Some(Instant::now());
+
+            self.app_state.invalidate_states();
+
+            let read_calls = self.cs2.ke_interface.total_read_calls();
+            self.frame_read_calls = read_calls - self.last_total_read_calls;
+            self.last_total_read_calls = read_calls;
         }
 
         let update_context = UpdateContext {
@@ -279,10 +324,6 @@ impl Application {
             let mut enhancement = enhancement.borrow_mut();
             enhancement.update(&update_context)?;
         }
-
-        let read_calls = self.cs2.ke_interface.total_read_calls();
-        self.frame_read_calls = read_calls - self.last_total_read_calls;
-        self.last_total_read_calls = read_calls;
 
         Ok(())
     }
@@ -432,9 +473,36 @@ fn real_main(args: &AppArgs) -> anyhow::Result<()> {
         log::warn!("{}", obfstr!("Running the controller as administrator might cause failures with your graphic drivers."));
     }
 
+    unsafe {
+        let process = GetCurrentProcess();
+
+        let process_set = SetPriorityClass(process, ABOVE_NORMAL_PRIORITY_CLASS).is_ok();
+        let thread_set =
+            SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL).is_ok();
+
+        let throttling = PROCESS_POWER_THROTTLING_STATE {
+            Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+            ControlMask: PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
+            StateMask: 0,
+        };
+        let ecoqos_cleared = SetProcessInformation(
+            process,
+            ProcessPowerThrottling,
+            &throttling as *const _ as *const std::ffi::c_void,
+            std::mem::size_of::<PROCESS_POWER_THROTTLING_STATE>() as u32,
+        )
+        .is_ok();
+
+        log::info!(
+            "Overlay priority above normal (process: {}, thread: {}, ecoqos off: {})",
+            process_set,
+            thread_set,
+            ecoqos_cleared
+        );
+    }
+
     log::info!("Initializing with default settings. Remote settings will be fetched in the background.");
     let settings: AppSettings = serde_yaml::from_str("").context("Failed to create default settings")?;
-
     let cs2 = match CS2Handle::create(settings.metrics) {
         Ok(handle) => handle,
         Err(err) => {
@@ -475,7 +543,7 @@ fn real_main(args: &AppArgs) -> anyhow::Result<()> {
 
     cs2.add_metrics_record(obfstr!("controller-status"), "initializing");
 
-    let mut app_state = StateRegistry::new(1024 * 8);
+    let app_state = StateRegistry::new(1024 * 8);
     app_state.set(StateCS2Handle::new(cs2.clone()), ())?;
     app_state.set(StateCS2Memory::new(cs2.create_memory_view()), ())?;
     app_state.set(settings, ())?;
@@ -616,6 +684,8 @@ fn real_main(args: &AppArgs) -> anyhow::Result<()> {
         settings_render_debug_window_changed: AtomicBool::new(true),
         username_state: username_state.clone(),
         radar_session_info: radar_session_info.clone(),
+        settings_vsync_changed: AtomicBool::new(true),
+        last_game_state_update: None,
     };
     let app = Rc::new(RefCell::new(app));
 
@@ -698,6 +768,7 @@ fn real_main(args: &AppArgs) -> anyhow::Result<()> {
                         // değişiklik bayraklarını manuel olarak tetikle.
                         app.settings_screen_capture_changed.store(true, Ordering::Relaxed);
                         app.settings_render_debug_window_changed.store(true, Ordering::Relaxed);
+                        app.settings_vsync_changed.store(true, Ordering::Relaxed);
                     }
                 }
                 Err(mpsc::TryRecvError::Empty) => {}

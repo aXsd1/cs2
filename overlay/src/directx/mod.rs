@@ -43,7 +43,7 @@ use windows::Win32::{
             D3D11_COMPARISON_ALWAYS,
             D3D11_CPU_ACCESS_FLAG,
             D3D11_CPU_ACCESS_WRITE,
-            D3D11_CREATE_DEVICE_FLAG,
+            D3D11_CREATE_DEVICE_SINGLETHREADED,
             D3D11_CULL_NONE,
             D3D11_FILL_SOLID,
             D3D11_FILTER_MIN_MAG_MIP_LINEAR,
@@ -78,6 +78,8 @@ use windows::Win32::{
             DXGI_ERROR_DEVICE_REMOVED,
             DXGI_ERROR_DEVICE_RESET,
             DXGI_ERROR_INVALID_CALL,
+            DXGI_ERROR_WAS_STILL_DRAWING,
+            DXGI_PRESENT_DO_NOT_WAIT,
             DXGI_SWAP_CHAIN_DESC,
             DXGI_SWAP_EFFECT_DISCARD,
             DXGI_USAGE_RENDER_TARGET_OUTPUT,
@@ -129,6 +131,7 @@ pub struct DirectXRenderBackend {
 
     window_size: (u32, u32),
     dirty_swap_chain: bool,
+    sync_interval: u32,
 }
 
 impl DirectXRenderBackend {
@@ -194,7 +197,7 @@ impl DirectXRenderBackend {
                 None,
                 *driver_type,
                 None,
-                D3D11_CREATE_DEVICE_FLAG(0),
+                D3D11_CREATE_DEVICE_SINGLETHREADED,
                 Some(&feature_levels),
                 D3D11_SDK_VERSION,
                 Some(&swap_chain_desc),
@@ -454,6 +457,7 @@ float4 main(PS_INPUT input) : SV_Target {
             constant_buffer,
             window_size,
             dirty_swap_chain: false,
+            sync_interval: 0,
         })
     }
 
@@ -591,6 +595,16 @@ float4 main(PS_INPUT input) : SV_Target {
 }
 
 impl RenderBackend for DirectXRenderBackend {
+    fn set_vsync(&mut self, enabled: bool) {
+        let interval = u32::from(enabled);
+        if self.sync_interval == interval {
+            return;
+        }
+
+        self.sync_interval = interval;
+        log::info!("Present sync interval set to {}", interval);
+    }
+
     fn update_fonts_texture(&mut self, imgui: &mut imgui::Context) {
         let fonts = imgui.fonts();
         fonts.tex_id = imgui::TextureId::from(usize::MAX);
@@ -848,10 +862,18 @@ impl RenderBackend for DirectXRenderBackend {
 
         if let Some(swap_chain) = &self.swap_chain {
             unsafe {
-                let present_result = swap_chain.Present(1, 0);
+                // Without vsync, drop the frame instead of sleeping on the compositor.
+                let present_flags = if self.sync_interval == 0 {
+                    DXGI_PRESENT_DO_NOT_WAIT
+                } else {
+                    0
+                };
+                let present_result = swap_chain.Present(self.sync_interval, present_flags);
                 if present_result.is_err() {
                     let error_code = present_result.0;
-                    if error_code == DXGI_ERROR_INVALID_CALL.0 {
+                    if error_code == DXGI_ERROR_WAS_STILL_DRAWING.0 {
+                        // Compositor busy, skip the frame.
+                    } else if error_code == DXGI_ERROR_INVALID_CALL.0 {
                         self.dirty_swap_chain = true;
                     } else if error_code == DXGI_ERROR_DEVICE_RESET.0 {
                         self.dirty_swap_chain = true;

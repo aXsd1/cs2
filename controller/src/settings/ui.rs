@@ -154,9 +154,7 @@ enum GrenadeHelperTransferState {
     },
     /// A transfer has been initiated.
     /// This might be either an export or import.
-    Active {
-        direction: GrenadeHelperTransferDirection,
-    },
+    Active,
     /// The current transfer failed.
     Failed {
         direction: GrenadeHelperTransferDirection,
@@ -169,7 +167,6 @@ enum GrenadeHelperTransferState {
     },
     ImportSuccess {
         count: usize,
-        replacing: bool,
     },
     ExportSuccess {
         target_path: PathBuf,
@@ -1905,11 +1902,9 @@ impl SettingsUI {
                         }
                     }
                 });
-                *transfer_state = GrenadeHelperTransferState::Active {
-                    direction: direction.clone(),
-                };
+                *transfer_state = GrenadeHelperTransferState::Active;
             }
-            GrenadeHelperTransferState::Active { .. } => {
+            GrenadeHelperTransferState::Active => {
                 /* Just waiting for the file picker to finish. */
             }
 
@@ -1949,10 +1944,8 @@ impl SettingsUI {
                     ui.same_line();
                     if ui.button_with_size("Yes", [button_width, 0.0]) {
                         settings.map_spots = elements.clone();
-                        *transfer_state = GrenadeHelperTransferState::ImportSuccess {
-                            count: total_count,
-                            replacing: false,
-                        };
+                        *transfer_state =
+                            GrenadeHelperTransferState::ImportSuccess { count: total_count };
                     }
                 } else {
                     ui.open_popup("Data Import");
